@@ -30,7 +30,19 @@ impl Tools {
 
 type Status<'a> = &'a dyn Fn(&str);
 
+/// What an update check did.
+#[derive(Default)]
+pub struct Report {
+    /// Some download tool was replaced.
+    pub tools: bool,
+    /// The new app version, installed and waiting for a relaunch.
+    pub app: Option<String>,
+    pub error: Option<String>,
+}
+
 // Nightly is the channel yt-dlp recommends: site fixes land there first.
+pub const REPO: &str = "https://github.com/nsanchez9009/dropdl";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const YTDLP: &str = "https://github.com/yt-dlp/yt-dlp-nightly-builds/releases";
 const DENO: &str = "https://github.com/denoland/deno/releases";
 const FFMPEG: &str = "https://ffmpeg.martin-riedl.de/redirect/latest/macos";
@@ -82,12 +94,20 @@ fn installed() -> Option<Tools> {
     HELPERS.iter().all(|h| bin().join(h).exists()).then_some(tools)
 }
 
-/// Daily update of all tools. A tool that can't be updated keeps working.
-pub fn update_if_due() {
-    if newest().is_some() && !checked_within(DAY) {
-        let _guard = LOCK.lock().unwrap();
-        update();
-    }
+/// Daily update of the tools and the app. Whatever can't be updated keeps
+/// working as it is.
+pub fn update_if_due() -> Option<Report> {
+    (newest().is_some() && !checked_within(DAY)).then(check_now)
+}
+
+pub fn check_now() -> Report {
+    let _guard = LOCK.lock().unwrap();
+    let (tools, tool_error) = update();
+    let (app, app_error) = match update_app() {
+        Ok(version) => (version, None),
+        Err(e) => (None, Some(e)),
+    };
+    Report { tools, app, error: tool_error.or(app_error) }
 }
 
 /// After a failed download: replace broken tools and fetch newer ones.
@@ -113,28 +133,70 @@ pub fn heal(used: &Tools, status: Status) -> bool {
         }
     }
     if !changed && !checked_within(Duration::from_secs(600)) {
-        changed = update();
+        changed = update().0;
     }
     changed
 }
 
-/// Checks every tool for a newer version. True if any was replaced.
-fn update() -> bool {
-    let mut changed = false;
-    if let Ok(version) = latest_tag(YTDLP) {
+/// Checks every tool for a newer version. Returns whether any was replaced,
+/// and the first thing that went wrong.
+fn update() -> (bool, Option<String>) {
+    let mut results = Vec::new();
+    results.push(latest_tag(YTDLP).and_then(|version| {
         // Written even if the install fails, so a bad release is retried tomorrow.
         let _ = fs::write(bin().join("checked"), &version);
-        if !bin().join(format!("yt-dlp-{version}")).exists() {
-            changed |= install_ytdlp(&version).is_ok();
+        if bin().join(format!("yt-dlp-{version}")).exists() {
+            return Ok(false);
         }
-    }
+        install_ytdlp(&version).map(|_| true)
+    }));
     for name in HELPERS {
         let current = fs::read_to_string(source_note(name)).unwrap_or_default();
-        if helper_url(name).is_ok_and(|url| url != current) {
-            changed |= install_helper(name).is_ok();
-        }
+        results.push(helper_url(name).and_then(|url| if url == current { Ok(false) } else { install_helper(name).map(|_| true) }));
     }
-    changed
+    (results.contains(&Ok(true)), results.into_iter().find_map(Result::err))
+}
+
+/// The .app this is running from, if any.
+pub fn app_bundle() -> Option<PathBuf> {
+    let exe = env::current_exe().ok()?.canonicalize().ok()?;
+    let app = exe.ancestors().nth(3)?;
+    app.extension().is_some_and(|e| e == "app").then(|| app.to_path_buf())
+}
+
+/// Swaps in a newer release of the app itself. It takes effect on relaunch.
+fn update_app() -> Result<Option<String>, String> {
+    static INSTALLED: Mutex<Option<String>> = Mutex::new(None);
+    let mut installed = INSTALLED.lock().unwrap();
+    let Some(app) = app_bundle() else { return Ok(None) };
+    let tag = latest_tag(&format!("{REPO}/releases"))?;
+    let version = tag.trim_start_matches('v').to_string();
+    if !newer(&version, installed.as_deref().unwrap_or(VERSION)) {
+        return Ok(installed.clone());
+    }
+    let zip = format!("{REPO}/releases/download/{tag}/dropdl-{}.zip", env::consts::ARCH);
+    let sum = curl(&[&format!("{zip}.sha256")])?;
+    let dir = fetch_zip(&zip, &sum)?;
+    let new = dir.0.join("dropdl.app");
+    output(Command::new("/usr/bin/codesign").args(["--verify", "--strict"]).arg(&new)).map_err(|e| format!("The new dropdl is damaged: {e}"))?;
+    let says = output(Command::new(new.join("Contents/MacOS/dropdl")).arg("--version")).map_err(|e| format!("The new dropdl doesn't start: {e}"))?;
+    if says.trim() != version {
+        return Err(format!("The new dropdl says it is version {}, not {version}", says.trim()));
+    }
+    let failed = |e: std::io::Error| format!("Can't replace {}: {e}", app.display());
+    let old = dir.0.join("old.app");
+    fs::rename(&app, &old).map_err(failed)?;
+    if let Err(e) = fs::rename(&new, &app) {
+        let _ = fs::rename(&old, &app);
+        return Err(failed(e));
+    }
+    *installed = Some(version);
+    Ok(installed.clone())
+}
+
+fn newer(a: &str, b: &str) -> bool {
+    let parts = |v: &str| v.split('.').map(|n| n.parse().unwrap_or(0)).collect::<Vec<u32>>();
+    parts(a) > parts(b)
 }
 
 fn checked_within(limit: Duration) -> bool {
@@ -272,5 +334,16 @@ fn output(cmd: &mut Command) -> Result<String, String> {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
         Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::newer;
+
+    #[test]
+    fn compares_versions() {
+        assert!(newer("0.10.0", "0.9.9") && newer("1.0.0", "0.9.9"));
+        assert!(!newer("0.2.0", "0.2.0") && !newer("0.1.9", "0.2.0"));
     }
 }

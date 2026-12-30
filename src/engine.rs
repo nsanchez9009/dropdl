@@ -471,7 +471,7 @@ fn explain(stderr: &str, kind: Kind) -> String {
         return "yt-dlp stopped without giving a reason".into();
     };
     if kind == Kind::Video && line.contains("Requested format is not available") {
-        return "This link has no (unwatermarked) video. Try Audio.".into();
+        return "No video at this link. Drop it on Audio instead.".into();
     }
     let mut s = line.trim_start_matches("ERROR:").trim();
     if s.starts_with('[') {

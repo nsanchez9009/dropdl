@@ -13,6 +13,7 @@ fn main() {
             println!("dropdl                            open the window\ndropdl audio|video <link> [dir]   download without a window");
             return;
         }
+        Some("--version") => return println!("{}", tools::VERSION),
         _ => return ui::run(),
     };
     let Some(url) = args.get(1).and_then(|a| engine::links(a).into_iter().next()) else {

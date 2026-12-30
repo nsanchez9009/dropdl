@@ -6,21 +6,21 @@ Works with YouTube, SoundCloud, TikTok (no watermark) and [everything else yt-dl
 
 ## Install
 
-You need [Rust](https://rustup.rs). Then:
+On an Apple Silicon Mac, paste this in Terminal:
 
 ```sh
-git clone https://github.com/nsanchez9009/dropdl
-cd dropdl
-packaging/bundle.sh
-cp -R dist/dropdl.app /Applications/
+curl -L https://github.com/nsanchez9009/dropdl/releases/latest/download/dropdl-aarch64.zip -o /tmp/dropdl.zip
+ditto -xk /tmp/dropdl.zip /Applications
 ```
 
-The first launch fetches yt-dlp, Deno and ffmpeg (about 350 MB on disk). After that the app keeps them up to date by itself.
+Or build it yourself with [Rust](https://rustup.rs): clone the repo, run `packaging/bundle.sh`, and move `dist/dropdl.app` to Applications.
+
+The first launch fetches yt-dlp, Deno and ffmpeg (about 350 MB on disk). After that the app checks daily and updates them and itself. **Check for Updates** does it right away.
 
 ## Use
 
 - Drag a link onto **Audio** or **Video**.
-- Or paste one with Cmd+V and click Audio or Video.
+- Or paste one with Cmd+V, then click Audio or Video (Cmd+1, Cmd+2).
 
 Files land in Downloads at the best quality the site offers. They always open on a Mac:
 

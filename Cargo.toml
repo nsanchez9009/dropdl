@@ -1,14 +1,14 @@
 [package]
 name = "dropdl"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Tiny drag and drop music and video downloader for macOS"
 
 [dependencies]
 objc2 = "0.6"
 dispatch2 = { version = "0.3", default-features = false, features = ["std"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString", "NSURL", "NSGeometry", "NSNotification", "NSObject", "NSEnumerator"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSView", "NSWindow", "NSControl", "NSTextField", "NSButton", "NSButtonCell", "NSCell", "NSActionCell", "NSImage", "NSProgressIndicator", "NSScrollView", "NSClipView", "NSPasteboard", "NSPasteboardItem", "NSDragging", "NSWorkspace", "NSMenu", "NSMenuItem", "NSColor", "NSFont", "NSText", "NSParagraphStyle", "NSGraphics", "NSRunningApplication", "NSEvent", "objc2-core-foundation"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString", "NSURL", "NSGeometry", "NSNotification", "NSObject", "NSEnumerator", "NSDictionary", "NSValue"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSView", "NSWindow", "NSControl", "NSTextField", "NSButton", "NSButtonCell", "NSCell", "NSActionCell", "NSImage", "NSImageView", "NSBox", "NSAccessibility", "NSAccessibilityConstants", "NSAccessibilityProtocols", "NSProgressIndicator", "NSScrollView", "NSClipView", "NSPasteboard", "NSPasteboardItem", "NSDragging", "NSWorkspace", "NSMenu", "NSMenuItem", "NSColor", "NSFont", "NSFontDescriptor", "NSText", "NSParagraphStyle", "NSGraphics", "NSRunningApplication", "NSEvent", "objc2-core-foundation"] }
 
 [profile.release]
 opt-level = "z"
