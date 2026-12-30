@@ -22,7 +22,12 @@ The first launch fetches yt-dlp, Deno and ffmpeg (about 350 MB on disk). After t
 - Drag a link onto **Audio** or **Video**.
 - Or paste one with Cmd+V and click Audio or Video.
 
-Files land in Downloads at the best quality the site offers, without re-encoding. If something fails, the row says why.
+Files land in Downloads at the best quality the site offers. They always open on a Mac:
+
+- Video is MP4. It's only re-encoded (to H.265) if QuickTime couldn't play it.
+- Audio is WAV if the site offers lossless, otherwise M4A or 320 kbps MP3.
+
+If something fails, the row says why.
 
 No window needed:
 

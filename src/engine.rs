@@ -34,6 +34,7 @@ pub enum Event {
 pub struct Handle {
     cancelled: AtomicBool,
     group: AtomicI32,
+    converter: AtomicI32,
 }
 
 unsafe extern "C" {
@@ -43,10 +44,12 @@ unsafe extern "C" {
 impl Handle {
     pub fn cancel(&self) {
         self.cancelled.store(true, SeqCst);
-        let group = self.group.load(SeqCst);
-        if group > 0 {
-            // yt-dlp leads its own process group, so this also stops ffmpeg.
-            unsafe { kill(-group, 15) };
+        for group in [&self.group, &self.converter] {
+            let group = group.load(SeqCst);
+            if group > 0 {
+                // yt-dlp leads its own process group, so this also stops ffmpeg.
+                unsafe { kill(-group, 15) };
+            }
         }
     }
     pub fn is_cancelled(&self) -> bool {
@@ -186,10 +189,8 @@ fn attempt(tools: &Tools, url: &str, kind: Kind, work: &Path, dest: &Path, handl
         .args(["--print", "before_dl:TI\t%(title)s"])
         .args(["--print", "after_move:OK\t%(width)s\t%(height)s\t%(vcodec)s\t%(acodec)s\t%(abr,tbr)s\t%(filepath)s"]);
     match kind {
-        // MP4 holds AV1/VP9 + Opus unchanged, and QuickTime opens AV1 + Opus.
         Kind::Video => cmd.args(["-f", VIDEO]).args(["--merge-output-format", "mp4"]),
-        // "best" keeps the source stream as it is, so nothing is re-encoded.
-        Kind::Audio => cmd.args(["-f", audio_format(url), "-x", "--audio-format", "best"]),
+        Kind::Audio => cmd.args(["-f", audio_format(url)]),
     };
     cmd.arg("--").arg(url);
     cmd.env("PYTHONUTF8", "1").current_dir(work);
@@ -220,20 +221,29 @@ fn attempt(tools: &Tools, url: &str, kind: Kind, work: &Path, dest: &Path, handl
                 emit(Event::Progress(percent, text));
             }
             "PP" => emit(Event::Status("Finishing…".into())),
-            "OK" if f.len() > 6 => match deliver(Path::new(&f[6..].join("\t")), dest) {
-                Ok(path) => {
-                    detail = describe(kind, &f, &path);
-                    files.push(path);
+            "OK" if f.len() > 6 => {
+                let mut file = PathBuf::from(f[6..].join("\t"));
+                let note;
+                match make_easy(&file, kind, &tools.ffmpeg_dir, handle, emit) {
+                    Ok((path, n)) => (file, note) = (path, n),
+                    Err(_) if handle.is_cancelled() => continue,
+                    Err(e) => note = format!(" · kept as downloaded, converting failed: {e}"),
                 }
-                // Never lose a finished download: keep it somewhere safe.
-                Err(e) => match deliver(Path::new(&f[6..].join("\t")), &tools::home().join("unsaved")) {
+                match deliver(&file, dest) {
                     Ok(path) => {
-                        move_error = Some(format!("{e}. Kept in {}", path.parent().unwrap().display()));
+                        detail = describe(kind, &f, &path, &note);
                         files.push(path);
                     }
-                    Err(_) => move_error = Some(e),
-                },
-            },
+                    // Never lose a finished download: keep it somewhere safe.
+                    Err(e) => match deliver(&file, &tools::home().join("unsaved")) {
+                        Ok(path) => {
+                            move_error = Some(format!("{e}. Kept in {}", path.parent().unwrap().display()));
+                            files.push(path);
+                        }
+                        Err(_) => move_error = Some(e),
+                    },
+                }
+            }
             _ => {}
         }
     }
@@ -300,7 +310,7 @@ fn progress(f: &[&str]) -> (Option<f64>, String) {
     (percent, text)
 }
 
-fn describe(kind: Kind, f: &[&str], path: &Path) -> String {
+fn describe(kind: Kind, f: &[&str], path: &Path, note: &str) -> String {
     let ext = path.extension().unwrap_or_default().to_string_lossy().to_uppercase();
     let codec = |c: &str| {
         let short = c.split('.').next().unwrap_or(c);
@@ -308,24 +318,123 @@ fn describe(kind: Kind, f: &[&str], path: &Path) -> String {
             "av01" => "AV1",
             "avc1" | "h264" => "H.264",
             "hvc1" | "hev1" | "h265" => "H.265",
-            "vp9" | "vp09" => "VP9",
             "mp4a" | "aac" => "AAC",
-            "opus" => "Opus",
             other => other,
         }
         .to_string()
     };
+    let mut parts = Vec::new();
     if kind == Kind::Video {
-        return match (num(f[1]), num(f[2])) {
-            (Some(w), Some(h)) => format!("{w}×{h} · {} · {ext}", codec(f[3])),
-            _ => ext,
+        if let (Some(w), Some(h)) = (num(f[1]), num(f[2])) {
+            parts.push(format!("{w}×{h}"));
+        }
+    }
+    let name = if kind == Kind::Video { f[3] } else { f[4] };
+    // After a conversion the note says what it was; the old codec is gone.
+    if note.is_empty() && name != "NA" && name != "none" {
+        parts.push(codec(name));
+        if let (Kind::Audio, "none", Some(rate)) = (kind, f[3], num(f[5])) {
+            parts.push(format!("{rate:.0} kbps"));
+        }
+    }
+    parts.push(ext);
+    parts.join(" · ") + note
+}
+
+/// Turns a download into a file that opens anywhere on a Mac: MP4 for video;
+/// WAV (lossless sources), M4A or MP3 for audio. Streams that are already fine
+/// are copied untouched. Returns the file and a note for the user.
+fn make_easy(file: &Path, kind: Kind, ffmpeg_dir: &Path, handle: &Handle, emit: &dyn Fn(Event)) -> Result<(PathBuf, String), String> {
+    let probe = |entry: &str, stream: &str| {
+        let out = Command::new(ffmpeg_dir.join("ffprobe"))
+            .args(["-v", "error", "-of", "default=nw=1:nk=1", "-select_streams", stream, "-show_entries", entry])
+            .arg(file)
+            .output();
+        out.map(|o| String::from_utf8_lossy(&o.stdout).lines().next().unwrap_or("").to_string()).unwrap_or_default()
+    };
+    let audio = probe("stream=codec_name", "a:0");
+    let video = if kind == Kind::Video { probe("stream=codec_name", "v:0") } else { String::new() };
+    if audio.is_empty() && video.is_empty() {
+        return Err("no playable stream found".into());
+    }
+    let hevc_tag = ["-tag:v", "hvc1"]; // QuickTime refuses the other HEVC tag.
+    let (ext, codecs, reencoded) = if kind == Kind::Video {
+        let keep_video = ["h264", "hevc", "av1"].contains(&video.as_str());
+        let keep_audio = ["", "aac", "opus", "mp3", "ac3", "eac3", "alac"].contains(&audio.as_str());
+        let mut codecs = vec!["-map", "0:v:0", "-map", "0:a:0?", "-movflags", "+faststart"];
+        // The Mac's hardware encoder, set high enough that the loss is hard to see.
+        codecs.extend(if keep_video { &["-c:v", "copy"][..] } else { &["-c:v", "hevc_videotoolbox", "-q:v", "70"] });
+        if video == "hevc" || !keep_video {
+            codecs.extend(hevc_tag);
+        }
+        codecs.extend(if keep_audio { &["-c:a", "copy"][..] } else { &["-c:a", "aac", "-b:a", "256k"] });
+        ("mp4", codecs, if !keep_video { Some((&video, "H.265")) } else if !keep_audio { Some((&audio, "AAC sound")) } else { None })
+    } else {
+        let mut codecs = vec!["-map", "0:a:0"];
+        let lossless = audio.starts_with("pcm_") || ["flac", "alac"].contains(&audio.as_str());
+        let (ext, codec, reencoded) = if audio == "aac" || audio == "mp3" {
+            (if audio == "mp3" { "mp3" } else { "m4a" }, &["-c:a", "copy"][..], None)
+        } else if lossless {
+            let deep = !["s16", "s16p", "u8"].contains(&probe("stream=sample_fmt", "a:0").as_str());
+            ("wav", if deep { &["-c:a", "pcm_s24le"][..] } else { &["-c:a", "pcm_s16le"] }, Some((&audio, "WAV")))
+        } else {
+            ("mp3", &["-c:a", "libmp3lame", "-b:a", "320k"][..], Some((&audio, "320 kbps MP3")))
         };
+        codecs.extend(codec);
+        (ext, codecs, reencoded)
+    };
+    let same_type = file.extension().is_some_and(|e| e == ext);
+    let bad_tag = video == "hevc" && probe("stream=codec_tag_string", "v:0") == "hev1";
+    if same_type && !bad_tag && (reencoded.is_none() || ext == "wav") {
+        return Ok((file.to_path_buf(), String::new()));
     }
-    match num(f[5]) {
-        // For TikTok this would be the whole video's bitrate, so leave it out.
-        Some(rate) if f[3] == "none" => format!("{} · {rate:.0} kbps · {ext}", codec(f[4])),
-        _ => format!("{} · {ext}", codec(f[4])),
+
+    emit(Event::Status("Converting…".into()));
+    let duration = Some(probe_duration(file, ffmpeg_dir)).filter(|d| *d > 0.0);
+    let folder = file.with_extension("converted");
+    fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    // Swap only the extension: titles can contain dots.
+    let out = folder.join(format!("{}.{ext}", file.file_stem().unwrap_or_default().to_string_lossy()));
+    let mut child = Command::new(ffmpeg_dir.join("ffmpeg"))
+        .args(["-nostdin", "-v", "error", "-progress", "pipe:1", "-y", "-i"])
+        .arg(file)
+        .args(codecs)
+        .arg(&out)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    handle.converter.store(child.id() as i32, SeqCst);
+    if handle.is_cancelled() {
+        handle.cancel();
     }
+    let mut err_pipe = child.stderr.take().unwrap();
+    let errors = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = err_pipe.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    for line in BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
+        if let (Some(us), Some(total)) = (line.strip_prefix("out_time_us=").and_then(num), duration) {
+            let percent = (us / 1e4 / total).clamp(0.0, 100.0);
+            emit(Event::Progress(Some(percent), format!("Converting · {percent:.0}%")));
+        }
+    }
+    let ok = child.wait().is_ok_and(|s| s.success());
+    handle.converter.store(0, SeqCst);
+    let errors = errors.join().unwrap_or_default();
+    if !ok {
+        return Err(errors.lines().last().unwrap_or("ffmpeg stopped").to_string());
+    }
+    let note = reencoded.map(|(from, to)| format!(" · {from} converted to {to}")).unwrap_or_default();
+    Ok((out, note))
+}
+
+fn probe_duration(file: &Path, ffmpeg_dir: &Path) -> f64 {
+    let out = Command::new(ffmpeg_dir.join("ffprobe")).args(["-v", "error", "-of", "csv=p=0", "-show_entries", "format=duration"]).arg(file).output();
+    out.ok().and_then(|o| num(String::from_utf8_lossy(&o.stdout).trim())).unwrap_or(0.0)
 }
 
 /// Moves a finished file into `dest`, adding a number if the name is taken.
