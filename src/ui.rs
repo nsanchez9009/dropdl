@@ -5,7 +5,7 @@ use crate::{
 };
 use dispatch2::DispatchQueue;
 use objc2::{
-    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::Retained,
     runtime::{AnyObject, NSObject, ProtocolObject, Sel},
     sel,
@@ -13,7 +13,7 @@ use objc2::{
 use objc2_app_kit::*;
 use objc2_foundation::*;
 use std::{
-    cell::{OnceCell, RefCell},
+    cell::RefCell,
     path::PathBuf,
     sync::{Arc, atomic::{AtomicUsize, Ordering::SeqCst}},
     thread,
@@ -189,22 +189,15 @@ fn links_on(board: &NSPasteboard) -> Vec<String> {
     found
 }
 
-#[derive(Default)]
-struct Ivars {
-    window: OnceCell<Retained<NSWindow>>,
-}
-
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = Ivars]
     struct Delegate;
     unsafe impl NSObjectProtocol for Delegate {}
     unsafe impl NSApplicationDelegate for Delegate {
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn launched(&self, _n: &NSNotification) {
-            let window = build(self);
-            let _ = self.ivars().window.set(window);
+            build(self);
             // Set up now, so the first download starts sooner, then keep the
             // tools current for as long as the window is open.
             thread::spawn(|| {
@@ -440,8 +433,6 @@ impl Ui {
         icon.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
         let title = NSTextField::labelWithString(&NSString::new(), mtm);
         let status = small_label(mtm);
-        // Digits of equal width keep the progress line from jittering.
-        status.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(11.0, unsafe { NSFontWeightRegular })));
         status.setMaximumNumberOfLines(2);
         if let Some(cell) = status.cell() {
             cell.setTruncatesLastVisibleLine(true);
@@ -536,6 +527,7 @@ impl Row {
         self.state = State::Active;
         self.handle = Arc::default();
         self.show_action();
+        // Digits of equal width keep the progress line from jittering.
         self.status.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(11.0, unsafe { NSFontWeightRegular })));
         self.status.setTextColor(Some(&NSColor::secondaryLabelColor()));
         self.bar.setDoubleValue(0.0);
@@ -619,7 +611,7 @@ fn tile(text: &str, symbol: &str, key: &str, target: &AnyObject, action: Sel, mt
     b
 }
 
-fn build(delegate: &Delegate) -> Retained<NSWindow> {
+fn build(delegate: &Delegate) {
     let mtm = delegate.mtm();
     let frame = rect(0.0, 0.0, 420.0, 460.0);
     let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::Miniaturizable | NSWindowStyleMask::Resizable;
@@ -683,7 +675,6 @@ fn build(delegate: &Delegate) -> Retained<NSWindow> {
     let mut ui = Ui { root, window: window.clone(), field, audio, video, audio_glow, video_glow, hint, message: 0, clear, scroll, list, version, github, update, line, relaunch: false, rows: vec![], next_id: 1, last_kind: Kind::Audio };
     ui.rest();
     ui.footer(&format!("Version {}", tools::VERSION), "");
-    ui.layout();
     window.setAutorecalculatesKeyViewLoop(true);
     window.center();
     window.setFrameAutosaveName(&NSString::from_str("main"));
@@ -692,7 +683,6 @@ fn build(delegate: &Delegate) -> Retained<NSWindow> {
     UI.with(|slot| *slot.borrow_mut() = Some(ui));
     // Restoring the saved window size happened before the UI could follow it.
     with(|ui| ui.layout());
-    window
 }
 
 /// Cut, copy, paste and quit shortcuts only work if a menu defines them.
@@ -721,7 +711,7 @@ pub fn run() {
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
     menu(&app, mtm);
     let delegate: Retained<Delegate> = {
-        let this = Delegate::alloc(mtm).set_ivars(Ivars::default());
+        let this = Delegate::alloc(mtm).set_ivars(());
         unsafe { msg_send![super(this), init] }
     };
     app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));

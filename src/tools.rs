@@ -7,7 +7,10 @@
 //! a checksum and actually started. Unpacking updates over an old version mixes
 //! incompatible files and breaks every download.
 use std::{
-    env, fs,
+    env,
+    ffi::{CString, c_char},
+    fs,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::Command,
     sync::Mutex,
@@ -40,15 +43,23 @@ pub struct Report {
     pub error: Option<String>,
 }
 
-// Nightly is the channel yt-dlp recommends: site fixes land there first.
 pub const REPO: &str = "https://github.com/nsanchez9009/dropdl";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Releases are signed with a key that is not on GitHub, so taking over the
+/// GitHub account isn't enough to push code to installed copies.
+const SIGNER: &str = "dropdl ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOvXZK0V8TRcRZRqBMy0atLJ+G81zARxu60MPu97rGxl\n";
+// Nightly is the channel yt-dlp recommends: site fixes land there first.
 const YTDLP: &str = "https://github.com/yt-dlp/yt-dlp-nightly-builds/releases";
 const DENO: &str = "https://github.com/denoland/deno/releases";
 const FFMPEG: &str = "https://ffmpeg.martin-riedl.de/redirect/latest/macos";
 const DAY: Duration = Duration::from_secs(86_400);
 const HELPERS: [&str; 3] = ["deno", "ffmpeg", "ffprobe"];
 const EXE: &str = "yt-dlp_macos";
+
+const RENAME_SWAP: u32 = 2;
+unsafe extern "C" {
+    fn renamex_np(from: *const c_char, to: *const c_char, flags: u32) -> i32;
+}
 
 static LOCK: Mutex<()> = Mutex::new(());
 
@@ -123,7 +134,11 @@ pub fn heal(used: &Tools, status: Status) -> bool {
         status("Repairing yt-dlp…");
         let broken = bin().join(format!("broken-{}", std::process::id()));
         let _ = fs::rename(used.ytdlp.parent().unwrap(), &broken);
-        changed |= latest_tag(YTDLP).and_then(|v| install_ytdlp(&v)).is_ok();
+        match latest_tag(YTDLP).and_then(|v| install_ytdlp(&v)) {
+            Ok(()) => changed = true,
+            // Offline, say: it may only have failed to start this once.
+            Err(_) => drop(fs::rename(&broken, used.ytdlp.parent().unwrap())),
+        }
         let _ = fs::remove_dir_all(&broken);
     }
     for name in HELPERS {
@@ -176,19 +191,17 @@ fn update_app() -> Result<Option<String>, String> {
     }
     let zip = format!("{REPO}/releases/download/{tag}/dropdl-{}.zip", env::consts::ARCH);
     let sum = curl(&[&format!("{zip}.sha256")])?;
-    let dir = fetch_zip(&zip, &sum)?;
+    let dir = fetch_zip(&zip, &sum, true)?;
     let new = dir.0.join("dropdl.app");
     output(Command::new("/usr/bin/codesign").args(["--verify", "--strict"]).arg(&new)).map_err(|e| format!("The new dropdl is damaged: {e}"))?;
     let says = output(Command::new(new.join("Contents/MacOS/dropdl")).arg("--version")).map_err(|e| format!("The new dropdl doesn't start: {e}"))?;
     if says.trim() != version {
         return Err(format!("The new dropdl says it is version {}, not {version}", says.trim()));
     }
-    let failed = |e: std::io::Error| format!("Can't replace {}: {e}", app.display());
-    let old = dir.0.join("old.app");
-    fs::rename(&app, &old).map_err(failed)?;
-    if let Err(e) = fs::rename(&new, &app) {
-        let _ = fs::rename(&old, &app);
-        return Err(failed(e));
+    // Trade places in one step, so there is always a complete app.
+    let c_path = |p: &Path| CString::new(p.as_os_str().as_bytes()).map_err(|e| e.to_string());
+    if unsafe { renamex_np(c_path(&new)?.as_ptr(), c_path(&app)?.as_ptr(), RENAME_SWAP) } != 0 {
+        return Err(format!("Can't replace {}: {}", app.display(), std::io::Error::last_os_error()));
     }
     *installed = Some(version);
     Ok(installed.clone())
@@ -241,7 +254,7 @@ fn install_ytdlp(version: &str) -> Result<(), String> {
     let base = format!("{YTDLP}/download/{version}");
     let sums = curl(&[&format!("{base}/SHA2-256SUMS")])?;
     let sum = sums.lines().find_map(|l| l.strip_suffix("  yt-dlp_macos.zip")).ok_or("yt-dlp's checksum list is incomplete")?;
-    let dir = fetch_zip(&format!("{base}/yt-dlp_macos.zip"), sum)?;
+    let dir = fetch_zip(&format!("{base}/yt-dlp_macos.zip"), sum, false)?;
     // First start of a new version takes a few seconds while macOS checks it.
     if !runs(&dir.0.join(EXE)) {
         return Err(format!("yt-dlp {version} doesn't start on this Mac"));
@@ -282,7 +295,7 @@ fn source_note(name: &str) -> PathBuf {
 fn install_helper(name: &str) -> Result<(), String> {
     let url = helper_url(name)?;
     let sum = curl(&[&format!("{url}.{}", if name == "deno" { "sha256sum" } else { "sha256" })])?;
-    let dir = fetch_zip(&url, &sum)?;
+    let dir = fetch_zip(&url, &sum, false)?;
     let file = dir.0.join(name);
     if !runs(&file) {
         return Err(format!("The new {name} doesn't start on this Mac"));
@@ -300,7 +313,9 @@ impl Drop for Scratch {
     }
 }
 
-fn fetch_zip(url: &str, sum: &str) -> Result<Scratch, String> {
+/// Downloads and unpacks a zip after checking its checksum and, for the app
+/// itself, its signature.
+fn fetch_zip(url: &str, sum: &str, signed: bool) -> Result<Scratch, String> {
     let name = url.rsplit('/').next().unwrap_or("tool.zip");
     let dir = Scratch(bin().join(format!("new-{}-{name}", std::process::id())));
     let zip = dir.0.with_extension("part");
@@ -312,10 +327,27 @@ fn fetch_zip(url: &str, sum: &str) -> Result<Scratch, String> {
         if first(&actual).len() != 64 || first(&actual) != first(sum) {
             return Err(format!("{name} failed its checksum, so it was not installed"));
         }
+        if signed {
+            check_signature(&zip, &format!("{url}.sig"))?;
+        }
         output(Command::new("/usr/bin/ditto").arg("-xk").arg(&zip).arg(&dir.0))
     })();
     let _ = fs::remove_file(&zip);
     result.map(|_| dir)
+}
+
+fn check_signature(zip: &Path, sig_url: &str) -> Result<(), String> {
+    let (sig, signer) = (zip.with_extension("sig"), zip.with_extension("signer"));
+    let result = (|| {
+        curl(&["-o", &sig.to_string_lossy(), sig_url])?;
+        fs::write(&signer, SIGNER).map_err(|e| e.to_string())?;
+        let data = fs::File::open(zip).map_err(|e| e.to_string())?;
+        let mut verify = Command::new("/usr/bin/ssh-keygen");
+        verify.args(["-Y", "verify", "-I", "dropdl", "-n", "dropdl", "-f"]).arg(&signer).arg("-s").arg(&sig);
+        output(verify.stdin(data))
+    })();
+    let _ = (fs::remove_file(sig), fs::remove_file(signer));
+    result.map(drop).map_err(|e| format!("The new dropdl isn't properly signed, so it was not installed: {e}"))
 }
 
 fn runs(exe: &Path) -> bool {
@@ -324,8 +356,8 @@ fn runs(exe: &Path) -> bool {
 }
 
 fn curl(args: &[&str]) -> Result<String, String> {
-    output(Command::new("/usr/bin/curl").args(["-q", "-fsSL", "--retry", "3", "--connect-timeout", "15", "--speed-limit", "1000", "--speed-time", "30"]).args(args))
-        .map_err(|e| format!("Couldn't fetch the download tools: {e}"))
+    output(Command::new("/usr/bin/curl").args(["-q", "-g", "-fsSL", "--proto", "=https", "--retry", "3", "--connect-timeout", "15", "--speed-limit", "1000", "--speed-time", "30"]).args(args))
+        .map_err(|e| format!("Download failed: {e}"))
 }
 
 fn output(cmd: &mut Command) -> Result<String, String> {

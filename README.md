@@ -9,8 +9,9 @@ Works with YouTube, SoundCloud, TikTok (no watermark) and [everything else yt-dl
 On an Apple Silicon Mac, paste this in Terminal:
 
 ```sh
-curl -L https://github.com/nsanchez9009/dropdl/releases/latest/download/dropdl-aarch64.zip -o /tmp/dropdl.zip
-ditto -xk /tmp/dropdl.zip /Applications
+d=$(mktemp -d) &&
+curl -fL https://github.com/nsanchez9009/dropdl/releases/latest/download/dropdl-aarch64.zip -o "$d/dropdl.zip" &&
+ditto -xk "$d/dropdl.zip" /Applications
 ```
 
 Or build it yourself with [Rust](https://rustup.rs): clone the repo, run `packaging/bundle.sh`, and move `dist/dropdl.app` to Applications.

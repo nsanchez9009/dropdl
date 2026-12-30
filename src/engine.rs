@@ -2,10 +2,11 @@
 use crate::tools::{self, Tools};
 use std::{
     fs,
+    hash::{BuildHasher, RandomState},
     io::{BufRead, BufReader, Read},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{ChildStderr, Command, Stdio},
     sync::{
         Condvar, Mutex,
         atomic::{AtomicBool, AtomicI32, Ordering::SeqCst},
@@ -127,7 +128,7 @@ fn with_retry(url: &str, kind: Kind, work: &Path, dest: &Path, handle: &Handle, 
     let used = unless_cancelled(handle, emit, |status| tools::ensure(status))??;
     let first = run(&used);
     let Err(reason) = &first else { return first };
-    if handle.is_cancelled() {
+    if handle.is_cancelled() || reason.contains("Private video") {
         return first;
     }
     // Sites change often: get newer tools if there are any, then try again.
@@ -172,8 +173,11 @@ fn unless_cancelled<T: Send + 'static>(
 
 fn attempt(tools: &Tools, url: &str, kind: Kind, work: &Path, dest: &Path, handle: &Handle, emit: &dyn Fn(Event)) -> Outcome {
     emit(Event::Status("Reading link…".into()));
+    // yt-dlp's log shares this stream and repeats text from links and pages, so
+    // only lines with a tag they can't guess are ours.
+    let tag = format!("{:016x}-", RandomState::new().hash_one(0));
     let mut cmd = Command::new(&tools.ytdlp);
-    cmd.args(["--ignore-config", "--no-playlist", "--newline", "--no-quiet", "--progress", "--color", "never"])
+    cmd.args(["--ignore-config", "--no-plugin-dirs", "--no-playlist", "--newline", "--no-quiet", "--progress", "--color", "never"])
         .args(["--encoding", "utf-8", "--retries", "10", "--fragment-retries", "10", "--extractor-retries", "3"])
         // A missing piece must be an error, not a silently damaged file.
         .args(["--abort-on-unavailable-fragments", "--socket-timeout", "20", "-N", "4", "--embed-metadata"])
@@ -184,10 +188,10 @@ fn attempt(tools: &Tools, url: &str, kind: Kind, work: &Path, dest: &Path, handl
         .arg("-P")
         .arg(work)
         .args(["-o", "%(playlist_index&{} - |)s%(title).150B.%(ext)s"])
-        .args(["--progress-template", "download:DL\t%(progress.downloaded_bytes)s\t%(progress.total_bytes)s\t%(progress.total_bytes_estimate)s\t%(progress.speed)s\t%(progress.eta)s\t%(info.vcodec)s\t%(info.playlist_index)s\t%(info.n_entries)s"])
-        .args(["--progress-template", "postprocess:PP"])
-        .args(["--print", "before_dl:TI\t%(title)s"])
-        .args(["--print", "after_move:OK\t%(width)s\t%(height)s\t%(vcodec)s\t%(acodec)s\t%(abr,tbr)s\t%(filepath)s"]);
+        .args(["--progress-template", &format!("download:{tag}DL\t%(progress.downloaded_bytes)s\t%(progress.total_bytes)s\t%(progress.total_bytes_estimate)s\t%(progress.speed)s\t%(progress.eta)s\t%(info.vcodec)s\t%(info.playlist_index)s\t%(info.n_entries)s")])
+        .args(["--progress-template", &format!("postprocess:{tag}PP")])
+        .args(["--print", &format!("before_dl:{tag}TI\t%(title)s")])
+        .args(["--print", &format!("after_move:{tag}OK\t%(width)s\t%(height)s\t%(vcodec)s\t%(acodec)s\t%(abr,tbr)s\t%(filepath)s")]);
     match kind {
         Kind::Video => cmd.args(["-f", VIDEO]).args(["--merge-output-format", "mp4"]),
         Kind::Audio => cmd.args(["-f", audio_format(url)]),
@@ -201,18 +205,14 @@ fn attempt(tools: &Tools, url: &str, kind: Kind, work: &Path, dest: &Path, handl
     if handle.is_cancelled() {
         handle.cancel(); // Cancelled between the check and the spawn.
     }
-    let mut err_pipe = child.stderr.take().unwrap();
-    let errors = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = err_pipe.read_to_end(&mut buf);
-        String::from_utf8_lossy(&buf).into_owned()
-    });
+    let errors = drain(child.stderr.take().unwrap());
 
     let (mut files, mut detail, mut move_error) = (Vec::new(), String::new(), None);
     let mut last = Instant::now() - Duration::from_secs(1);
     for line in BufReader::new(child.stdout.take().unwrap()).split(b'\n').map_while(Result::ok) {
         let line = String::from_utf8_lossy(&line);
-        let f: Vec<&str> = line.trim_end().split('\t').collect();
+        let Some(line) = line.trim_end().strip_prefix(tag.as_str()) else { continue };
+        let f: Vec<&str> = line.split('\t').collect();
         match f[0] {
             "TI" if f.len() > 1 => emit(Event::Title(f[1..].join(" "))),
             "DL" if f.len() > 8 && last.elapsed().as_millis() > 100 => {
@@ -222,7 +222,16 @@ fn attempt(tools: &Tools, url: &str, kind: Kind, work: &Path, dest: &Path, handl
             }
             "PP" => emit(Event::Status("Finishing…".into())),
             "OK" if f.len() > 6 => {
-                let mut file = PathBuf::from(f[6..].join("\t"));
+                // Files are moved from here, so never accept one from elsewhere.
+                let found = PathBuf::from(f[6..].join("\t")).canonicalize();
+                let (Ok(mut file), Ok(root)) = (found, work.canonicalize()) else {
+                    move_error = Some("The downloaded file has gone missing".into());
+                    continue;
+                };
+                if !file.starts_with(&root) {
+                    move_error = Some("yt-dlp reported a file outside the work folder".into());
+                    continue;
+                }
                 let note;
                 match make_easy(&file, kind, &tools.ffmpeg_dir, handle, emit) {
                     Ok((path, n)) => (file, note) = (path, n),
@@ -272,6 +281,15 @@ fn attempt(tools: &Tools, url: &str, kind: Kind, work: &Path, dest: &Path, handl
         detail += " · the uploader's original file needs a SoundCloud login";
     }
     Ok((files, detail))
+}
+
+/// Collects error output on its own thread, so a full pipe can't block.
+fn drain(mut pipe: ChildStderr) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = pipe.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    })
 }
 
 /// Best picture plus best sound, else the best file that has both, else a
@@ -345,15 +363,17 @@ fn describe(kind: Kind, f: &[&str], path: &Path, note: &str) -> String {
 /// WAV (lossless sources), M4A or MP3 for audio. Streams that are already fine
 /// are copied untouched. Returns the file and a note for the user.
 fn make_easy(file: &Path, kind: Kind, ffmpeg_dir: &Path, handle: &Handle, emit: &dyn Fn(Event)) -> Result<(PathBuf, String), String> {
-    let probe = |entry: &str, stream: &str| {
-        let out = Command::new(ffmpeg_dir.join("ffprobe"))
-            .args(["-v", "error", "-of", "default=nw=1:nk=1", "-select_streams", stream, "-show_entries", entry])
-            .arg(file)
-            .output();
-        out.map(|o| String::from_utf8_lossy(&o.stdout).lines().next().unwrap_or("").to_string()).unwrap_or_default()
-    };
-    let audio = probe("stream=codec_name", "a:0");
-    let video = if kind == Kind::Video { probe("stream=codec_name", "v:0") } else { String::new() };
+    let out = Command::new(ffmpeg_dir.join("ffprobe"))
+        .args(["-v", "error", "-of", "compact=p=0", "-show_entries"])
+        .arg("stream=codec_type,codec_name,codec_tag_string,sample_fmt:format=duration")
+        .arg(file)
+        .output();
+    let info = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    // One line per stream, as "key=value|key=value".
+    let field = |line: &str, key: &str| line.split('|').find_map(|p| p.strip_prefix(key)?.strip_prefix('=')).unwrap_or("").to_string();
+    let stream = |kind: &str| info.lines().find(|l| field(l, "codec_type") == kind).unwrap_or("");
+    let (a, v) = (stream("audio"), if kind == Kind::Video { stream("video") } else { "" });
+    let (audio, video) = (field(a, "codec_name"), field(v, "codec_name"));
     if audio.is_empty() && video.is_empty() {
         return Err("no playable stream found".into());
     }
@@ -375,7 +395,7 @@ fn make_easy(file: &Path, kind: Kind, ffmpeg_dir: &Path, handle: &Handle, emit: 
         let (ext, codec, reencoded) = if audio == "aac" || audio == "mp3" {
             (if audio == "mp3" { "mp3" } else { "m4a" }, &["-c:a", "copy"][..], None)
         } else if lossless {
-            let deep = !["s16", "s16p", "u8"].contains(&probe("stream=sample_fmt", "a:0").as_str());
+            let deep = !["s16", "s16p", "u8"].contains(&field(a, "sample_fmt").as_str());
             ("wav", if deep { &["-c:a", "pcm_s24le"][..] } else { &["-c:a", "pcm_s16le"] }, Some((&audio, "WAV")))
         } else {
             ("mp3", &["-c:a", "libmp3lame", "-b:a", "320k"][..], Some((&audio, "320 kbps MP3")))
@@ -384,13 +404,13 @@ fn make_easy(file: &Path, kind: Kind, ffmpeg_dir: &Path, handle: &Handle, emit: 
         (ext, codecs, reencoded)
     };
     let same_type = file.extension().is_some_and(|e| e == ext);
-    let bad_tag = video == "hevc" && probe("stream=codec_tag_string", "v:0") == "hev1";
+    let bad_tag = video == "hevc" && field(v, "codec_tag_string") == "hev1";
     if same_type && !bad_tag && (reencoded.is_none() || ext == "wav") {
         return Ok((file.to_path_buf(), String::new()));
     }
 
     emit(Event::Status("Converting…".into()));
-    let duration = Some(probe_duration(file, ffmpeg_dir)).filter(|d| *d > 0.0);
+    let duration = info.lines().find_map(|l| num(&field(l, "duration"))).filter(|d| *d > 0.0);
     let folder = file.with_extension("converted");
     fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     // Swap only the extension: titles can contain dots.
@@ -410,12 +430,7 @@ fn make_easy(file: &Path, kind: Kind, ffmpeg_dir: &Path, handle: &Handle, emit: 
     if handle.is_cancelled() {
         handle.cancel();
     }
-    let mut err_pipe = child.stderr.take().unwrap();
-    let errors = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = err_pipe.read_to_end(&mut buf);
-        String::from_utf8_lossy(&buf).into_owned()
-    });
+    let errors = drain(child.stderr.take().unwrap());
     for line in BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
         if let (Some(us), Some(total)) = (line.strip_prefix("out_time_us=").and_then(num), duration) {
             let percent = (us / 1e4 / total).clamp(0.0, 100.0);
@@ -430,11 +445,6 @@ fn make_easy(file: &Path, kind: Kind, ffmpeg_dir: &Path, handle: &Handle, emit: 
     }
     let note = reencoded.map(|(from, to)| format!(" · {from} converted to {to}")).unwrap_or_default();
     Ok((out, note))
-}
-
-fn probe_duration(file: &Path, ffmpeg_dir: &Path) -> f64 {
-    let out = Command::new(ffmpeg_dir.join("ffprobe")).args(["-v", "error", "-of", "csv=p=0", "-show_entries", "format=duration"]).arg(file).output();
-    out.ok().and_then(|o| num(String::from_utf8_lossy(&o.stdout).trim())).unwrap_or(0.0)
 }
 
 /// Moves a finished file into `dest`, adding a number if the name is taken.
